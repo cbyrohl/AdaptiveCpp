@@ -21,6 +21,7 @@
 namespace llvm {
 class Region;
 class AssumptionCache;
+class InlineFunctionInfo;
 } // namespace llvm
 
 namespace hipsycl::compiler {
@@ -116,6 +117,10 @@ llvm::BasicBlock *getWorkItemLoopBodyEntry(const llvm::Loop *WILoop);
 
 bool checkedInlineFunction(llvm::CallBase *CI, llvm::StringRef PassPrefix,
                            int NoInlineDebugLevel = HIPSYCL_DEBUG_LEVEL_WARNING);
+//! Like above, but exposes the inlining info, e.g. the call sites cloned from the callee body
+//! (IFI.InlinedCallSites), so that callers can continue processing without rescanning.
+bool checkedInlineFunction(llvm::CallBase *CI, llvm::StringRef PassPrefix, int NoInlineDebugLevel,
+                           llvm::InlineFunctionInfo &IFI);
 
 bool isAnnotatedParallel(llvm::Loop *TheLoop);
 
