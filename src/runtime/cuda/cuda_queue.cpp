@@ -12,6 +12,7 @@
 #include "hipSYCL/common/appdb.hpp"
 #include "hipSYCL/common/filesystem.hpp"
 #include "hipSYCL/common/hcf_container.hpp"
+#include "hipSYCL/common/settings.hpp"
 #include "hipSYCL/common/spin_lock.hpp"
 #include "hipSYCL/runtime/kernel_configuration.hpp"
 #include "hipSYCL/runtime/adaptivity_engine.hpp"
@@ -682,6 +683,15 @@ result cuda_queue::submit_sscp_kernel_from_code_object(
                           this->_ptx_version);
   _config.set_build_option(kernel_build_option::ptx_target_device,
                           this->_ptx_target);
+
+  // Include the policy in both cache keys. Leave existing keys intact when unset. [AI-Codex]
+  static const auto inlining_policy = [] {
+    std::string value;
+    common::settings::try_retrieve_settings_variable("jitopt_ptx_inlining_policy", value);
+    return value;
+  }();
+  if (!inlining_policy.empty())
+    _config.set_build_option(kernel_build_option::ptx_inlining_policy, inlining_policy);
 
   auto binary_configuration_id = adaptivity_engine.finalize_binary_configuration(_config);
   auto code_object_configuration_id = binary_configuration_id;

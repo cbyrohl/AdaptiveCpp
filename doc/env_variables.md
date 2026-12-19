@@ -40,6 +40,23 @@
   * `sleef`: Use SLEEF.
   * `armpl`: Use amath from Arm Performance Libraries.
 
+### Generic CUDA and HIP JIT inlining
+
+* `ACPP_JITOPT_PTX_INLINING_POLICY` selects the policy for NVIDIA GPUs (CUDA).
+* `ACPP_JITOPT_AMDGPU_INLINING_POLICY` selects the policy for AMD GPUs (HIP).
+
+Both default to `force`. Set either to `llvm` before starting the application
+to let LLVM choose whether to inline eligible helpers on that backend.
+Kernel entry points, explicit always-inline functions and helpers that depend
+on work-item state retain their usual handling. The JIT also keeps forced
+inlining for indirect calls, unknown external calls and references to globals.
+
+The `llvm` policy can reduce compile time for large kernels. Device function
+calls may increase stack or register usage. Measure throughput on your device
+before adopting the policy. Each explicit setting has a separate JIT cache
+entry. Leaving the variable unset preserves existing cache keys. These
+settings apply to `--acpp-targets=generic` only. <!-- [AI-Codex] -->
+
 ### Generic OpenMP JIT inlining
 
 Set these options before starting the application. The selected options participate in the JIT cache key.

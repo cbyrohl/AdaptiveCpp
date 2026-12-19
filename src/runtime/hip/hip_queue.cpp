@@ -12,6 +12,7 @@
 #include "hipSYCL/runtime/adaptivity_engine.hpp"
 #include "hipSYCL/runtime/hip/hip_target.hpp"
 #include "hipSYCL/common/hcf_container.hpp"
+#include "hipSYCL/common/settings.hpp"
 #include "hipSYCL/runtime/hip/hip_hardware_manager.hpp"
 #include "hipSYCL/runtime/hip/hip_queue.hpp"
 #include "hipSYCL/runtime/hip/hip_backend.hpp"
@@ -621,6 +622,15 @@ result hip_queue::submit_sscp_kernel_from_code_object(
                           target_arch_name);
   _config.set_build_option(kernel_build_option::desired_subgroup_size,
                           ctx->get_wavefront_size());
+
+  // Include the policy in both cache keys. Leave existing keys intact when unset. [AI-Codex]
+  static const auto inlining_policy = [] {
+    std::string value;
+    common::settings::try_retrieve_settings_variable("jitopt_amdgpu_inlining_policy", value);
+    return value;
+  }();
+  if (!inlining_policy.empty())
+    _config.set_build_option(kernel_build_option::amdgpu_inlining_policy, inlining_policy);
 
   auto binary_configuration_id = adaptivity_engine.finalize_binary_configuration(_config);
   auto code_object_configuration_id = binary_configuration_id;

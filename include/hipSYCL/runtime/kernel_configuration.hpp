@@ -69,7 +69,9 @@ enum class kernel_build_option : int {
   host_inline_growth,
   host_inline_threshold,
   host_attributor,
-  host_cpu_target
+  host_cpu_target,
+  ptx_inlining_policy,
+  amdgpu_inlining_policy
 };
 
 enum class kernel_build_flag : int {

@@ -10,6 +10,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #include "hipSYCL/compiler/llvm-to-backend/host/LLVMToHost.hpp"
 
+#include "../InliningPolicy.hpp"
 #include "hipSYCL/common/debug.hpp"
 #include "hipSYCL/compiler/cbs/SplitterAnnotationAnalysis.hpp"
 #include "hipSYCL/compiler/llvm-to-backend/GlobalInliningAttributorPass.hpp"
@@ -18,8 +19,6 @@
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/SmallVector.h>
-#include <llvm/ADT/StringSwitch.h>
-#include <llvm/IR/Constants.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
 #include <llvm/Support/MathExtras.h>
@@ -31,27 +30,7 @@ using namespace hipsycl::compiler;
 
 namespace {
 
-using FunctionSet = llvm::SmallPtrSet<llvm::Function *, 32>;
-using CallGraph = llvm::DenseMap<llvm::Function *, llvm::SmallVector<llvm::CallBase *, 4>>;
-
-bool referencesGlobal(const llvm::Value &V) {
-  if (llvm::isa<llvm::GlobalValue>(V))
-    return true;
-  if (const auto *C = llvm::dyn_cast<llvm::Constant>(&V))
-    return llvm::any_of(C->operands(), [](const llvm::Use &U) {
-      return referencesGlobal(*U.get());
-    });
-  return false;
-}
-
-bool isScalarMathBuiltin(llvm::StringRef Name) {
-  return llvm::StringSwitch<bool>(Name)
-      .Cases("__acpp_sscp_fma_f32", "__acpp_sscp_fma_f64", true)
-      .Cases("__acpp_sscp_fabs_f32", "__acpp_sscp_fabs_f64", true)
-      .Cases("__acpp_sscp_fmin_f32", "__acpp_sscp_fmin_f64", true)
-      .Cases("__acpp_sscp_fmax_f32", "__acpp_sscp_fmax_f64", true)
-      .Default(false);
-}
+using namespace hipsycl::compiler::inlining;
 
 bool matchesPattern(llvm::StringRef Name, llvm::StringRef Patterns) {
   while (!Patterns.empty()) {
@@ -62,52 +41,6 @@ bool matchesPattern(llvm::StringRef Name, llvm::StringRef Patterns) {
     Patterns = Tail;
   }
   return false;
-}
-
-FunctionSet findRequiredFunctions(llvm::Module &M, CallGraph &Calls) {
-  const SplitterAnnotationInfo Splitters{M};
-  llvm::DenseMap<llvm::Function *, llvm::SmallVector<llvm::Function *, 4>> Callers;
-  FunctionSet Required;
-  llvm::SmallVector<llvm::Function *, 32> Pending;
-
-  for (auto &F : M) {
-    if (F.isDeclaration())
-      continue;
-    bool NeedsFlattening = F.isConvergent() || F.hasPersonalityFn() ||
-                           Splitters.isSplitterFunc(&F);
-    for (auto &BB : F) {
-      for (auto &I : BB) {
-        auto *Call = llvm::dyn_cast<llvm::CallBase>(&I);
-        if (Call) {
-          auto *Callee = Call->getCalledFunction();
-          if (!Callee || Call->isConvergent() || Splitters.isSplitterFunc(Callee) ||
-              (Callee->isDeclaration() && !Callee->isIntrinsic() &&
-               !isScalarMathBuiltin(Callee->getName()))) {
-            NeedsFlattening = true;
-          }
-          if (Callee && !Callee->isDeclaration()) {
-            Calls[&F].push_back(Call);
-            Callers[Callee].push_back(&F);
-          }
-        }
-        // CBS only rewrites work-group state inside the kernel.
-        NeedsFlattening |= llvm::any_of(I.operands(), [&](const llvm::Use &U) {
-          return (!Call || !Call->isCallee(&U)) && referencesGlobal(*U.get());
-        });
-      }
-    }
-    if (NeedsFlattening) {
-      Required.insert(&F);
-      Pending.push_back(&F);
-    }
-  }
-
-  while (!Pending.empty()) {
-    for (auto *Caller : Callers[Pending.pop_back_val()])
-      if (Required.insert(Caller).second)
-        Pending.push_back(Caller);
-  }
-  return Required;
 }
 
 uint64_t expandedSize(llvm::Function *F, const CallGraph &Calls,
@@ -193,7 +126,7 @@ void promoteSmallDuplication(const FunctionSet &Kernels, const CallGraph &Calls,
 
 void keepCallOutOfLine(llvm::CallBase &Call) {
   Call.addFnAttr(llvm::Attribute::NoInline);
-  Call.addFnAttr(llvm::Attribute::get(Call.getContext(), HostSkipForcedInliningAttr));
+  Call.addFnAttr(llvm::Attribute::get(Call.getContext(), SkipForcedInliningAttr));
 }
 
 } // namespace
@@ -207,7 +140,10 @@ bool LLVMToHostTranslator::configureInlining(llvm::Module &M) {
     return true;
 
   CallGraph Calls;
-  FunctionSet Forced = findRequiredFunctions(M, Calls);
+  const SplitterAnnotationInfo Splitters{M};
+  FunctionSet Forced = findRequiredFunctions(
+      M, [&](llvm::Function *F) { return Splitters.isSplitterFunc(F); },
+      isScalarMathBuiltin, &Calls);
   FunctionSet Kernels, Excluded;
   llvm::DenseMap<llvm::Function *, uint64_t> Sizes;
 
@@ -266,7 +202,7 @@ bool LLVMToHostTranslator::configureInlining(llvm::Module &M) {
           keepCallOutOfLine(*Call);
       }
     } else {
-      F.addFnAttr(HostSkipForcedInliningAttr);
+      F.addFnAttr(SkipForcedInliningAttr);
       if (InlineBudget || Excluded.contains(&F))
         F.addFnAttr(llvm::Attribute::NoInline);
     }
