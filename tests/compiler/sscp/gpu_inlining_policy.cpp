@@ -25,6 +25,8 @@
 
 int main() {
   auto q = get_queue();
+  if (!q.get_device().is_gpu())
+    return 1;
   auto *out = sycl::malloc_device<float>(8, q);
   q.parallel_for(sycl::nd_range<1>{8, 4}, [=](sycl::nd_item<1> item) {
      unsigned i = indexHelper(item);

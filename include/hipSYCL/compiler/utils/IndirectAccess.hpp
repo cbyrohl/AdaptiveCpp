@@ -16,8 +16,9 @@
 #include <llvm/IR/GlobalVariable.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Type.h>
-#include <llvm/ADT/SmallVector.h>
+#include <llvm/ADT/SetVector.h>
 #include <llvm/Support/Casting.h>
+#include <optional>
 
 #include "LLVMUtils.hpp"
 
@@ -25,9 +26,9 @@ namespace hipsycl {
 namespace compiler {
 namespace utils {
 
-// Note: This function should be run after optimizations and inlining!
-// It does *not* handle function calls!
-// TODO: Generalize this if we ever want to support partially inlined kernels
+// Check the optimized kernel and every reachable helper before inferring
+// noalias. A pointer load may survive in a helper even if the entry point
+// has no indirect accesses of its own. [AI-Codex]
 inline bool IsFunctionFreeOfIndirectAccess(llvm::Function *F,
                                            std::optional<int> IgnoredLocalAS = 3,
                                            bool IgnoreAcppBuiltinGlobals = true) {
@@ -50,36 +51,39 @@ inline bool IsFunctionFreeOfIndirectAccess(llvm::Function *F,
     return false;
   };
 
-  if(!F)
+  if (!F)
     return true;
-  for(auto& BB : *F) {
-    for(auto& I : BB) {
-      if(auto* ITP = llvm::dyn_cast<llvm::IntToPtrInst>(&I)) {
-        if(!IgnorePointer(ITP))
-          return false;
-      } else if(auto* BI = llvm::dyn_cast<llvm::BitCastInst>(&I)) {
-        if(BI->getType()->isPointerTy() && !BI->getSrcTy()->isPointerTy()) {
-          if(!IgnorePointer(BI))
+  llvm::SmallSetVector<llvm::Function *, 8> Functions;
+  Functions.insert(F);
+  for (std::size_t Index = 0; Index < Functions.size(); ++Index) {
+    for (auto &BB : *Functions[Index]) {
+      for (auto &I : BB) {
+        if (auto *ITP = llvm::dyn_cast<llvm::IntToPtrInst>(&I)) {
+          if (!IgnorePointer(ITP))
             return false;
-        }
-      }
-      else if(auto* LI = llvm::dyn_cast<llvm::LoadInst>(&I)) {
-        if(LI->getType()->isPointerTy()) {
-          llvm::Value* Op = LI->getPointerOperand();
-          if(!IgnorePointer(Op))
+        } else if (auto *BI = llvm::dyn_cast<llvm::BitCastInst>(&I)) {
+          if (BI->getType()->isPointerTy() && !BI->getSrcTy()->isPointerTy()) {
+            if (!IgnorePointer(BI))
+              return false;
+          }
+        } else if (auto *LI = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+          if (LI->getType()->isPointerTy()) {
+            llvm::Value *Op = LI->getPointerOperand();
+            if (!IgnorePointer(Op))
+              return false;
+          }
+        } else if (auto *AI = llvm::dyn_cast<llvm::AtomicRMWInst>(&I)) {
+          if (AI->getType()->isPointerTy())
             return false;
+        } else if (auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
+          if (CB->getType()->isPointerTy())
+            return false;
+          auto *Callee = CB->getCalledFunction();
+          if (!Callee)
+            return false;
+          if (!Callee->isDeclaration())
+            Functions.insert(Callee);
         }
-      } else if(auto* AI = llvm::dyn_cast<llvm::AtomicRMWInst>(&I)) {
-        if(AI->getType()->isPointerTy())
-          return false;
-      } else if(auto* CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
-        // User functions should be inlined at the point this
-        // analysis is run. So this is mainly to handle 
-        // LLVM, AdaptiveCpp, backend builtins.
-        if(CB->getType()->isPointerTy())
-          return false;
-        if(CB->isIndirectCall())
-          return false;
       }
     }
   }
