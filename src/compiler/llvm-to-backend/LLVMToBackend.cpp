@@ -8,6 +8,7 @@
  * See file LICENSE in the project root for full license details.
  */
 // SPDX-License-Identifier: BSD-2-Clause
+#include "InliningPolicy.hpp"
 #include "hipSYCL/common/debug.hpp"
 #include "hipSYCL/compiler/llvm-to-backend/AddressSpaceInferencePass.hpp"
 #include "hipSYCL/compiler/llvm-to-backend/DeadArgumentEliminationPass.hpp"
@@ -192,6 +193,18 @@ bool LLVMToBackendTranslator::setBuildFlag(const std::string &Flag) {
 bool LLVMToBackendTranslator::setBuildOption(const std::string &Option, const std::string &Value) {
   HIPSYCL_DEBUG_INFO << "LLVMToBackend: Using build option: " << Option << "=" << Value << "\n";
 
+  using Backend = sycl::AdaptiveCpp_jit::compiler_backend;
+  const auto Target = static_cast<Backend>(getBackendId());
+  if ((Target == Backend::ptx && Option == "ptx-inlining-policy") ||
+      (Target == Backend::amdgpu && Option == "amdgpu-inlining-policy")) {
+    if (Value != "llvm" && Value != "force") {
+      registerError("LLVMToBackend: Invalid value for " + Option + ": " + Value);
+      return false;
+    }
+    UseGPUInlinerPolicy = Value == "llvm";
+    return true;
+  }
+
   if(Option == "known-group-size-x") {
     KnownGroupSizeX = std::stoi(Value);
     return true;
@@ -266,6 +279,36 @@ bool LLVMToBackendTranslator::fullTransformation(const std::string &LLVMIR, std:
     return false;
   }
 
+  return true;
+}
+
+bool LLVMToBackendTranslator::configureInlining(llvm::Module &M) {
+  if (!UseGPUInlinerPolicy)
+    return true;
+
+  // Identify entries by name before backend calling conventions are set.
+  // Helpers linked later from device libraries retain forced inlining. [AI-Codex]
+  auto IsScalarMath = [](llvm::StringRef Name) {
+    // These PTX and AMDGPU builtins lower to scalar device math without
+    // reading work-item state. Keep unknown external calls conservative.
+    return llvm::StringSwitch<bool>(Name)
+        .Cases("__acpp_sscp_sqrt_f32", "__acpp_sscp_sqrt_f64", true)
+        .Cases("__acpp_sscp_rsqrt_f32", "__acpp_sscp_rsqrt_f64", true)
+        .Cases("__acpp_sscp_isfinite_f32", "__acpp_sscp_isfinite_f64", true)
+        .Cases("__acpp_sscp_copysign_f32", "__acpp_sscp_copysign_f64", true)
+        .Cases("__acpp_sscp_round_f32", "__acpp_sscp_round_f64", true)
+        .Default(inlining::isScalarMathBuiltin(Name));
+  };
+  auto Required = inlining::findRequiredFunctions(
+      M, [](llvm::Function *) { return false; }, IsScalarMath);
+  for (const auto &Name : Kernels)
+    if (auto *F = M.getFunction(Name))
+      Required.insert(F);
+
+  for (auto &F : M)
+    if (!F.isDeclaration() && !Required.contains(&F) &&
+        !F.hasFnAttribute(llvm::Attribute::AlwaysInline))
+      F.addFnAttr(SkipForcedInliningAttr);
   return true;
 }
 

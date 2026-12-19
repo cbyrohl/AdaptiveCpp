@@ -56,8 +56,8 @@ bool inlineCallsOnce(llvm::Function &F) {
     if (!CallI)
       continue;
     auto *Callee = CallI->getCalledFunction();
-    if (!Callee || Callee->hasFnAttribute(HostSkipForcedInliningAttr) ||
-        CallI->getAttributes().hasFnAttr(HostSkipForcedInliningAttr))
+    if (!Callee || Callee->hasFnAttribute(SkipForcedInliningAttr) ||
+        CallI->getAttributes().hasFnAttr(SkipForcedInliningAttr))
       continue;
 
     llvm::InlineFunctionInfo IFI;

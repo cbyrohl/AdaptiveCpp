@@ -18,7 +18,8 @@
 namespace hipsycl {
 namespace compiler {
 
-inline constexpr char HostSkipForcedInliningAttr[] = "acpp.host.skip_forced_inlining";
+// Preserve the original attribute spelling for existing host IR. [AI-Codex]
+inline constexpr char SkipForcedInliningAttr[] = "acpp.host.skip_forced_inlining";
 
 class GlobalInliningAttributorPass : public llvm::PassInfoMixin<GlobalInliningAttributorPass> {
 public:

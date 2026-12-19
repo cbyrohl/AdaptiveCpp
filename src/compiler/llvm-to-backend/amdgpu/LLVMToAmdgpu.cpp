@@ -10,6 +10,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #include "hipSYCL/compiler/llvm-to-backend/amdgpu/LLVMToAmdgpu.hpp"
 #include "hipSYCL/compiler/llvm-to-backend/AddressSpaceInferencePass.hpp"
+#include "hipSYCL/compiler/llvm-to-backend/GlobalInliningAttributorPass.hpp"
 #include "hipSYCL/compiler/llvm-to-backend/Utils.hpp"
 #include "hipSYCL/compiler/sscp/IRConstantReplacer.hpp"
 #include "hipSYCL/compiler/utils/LLVMUtils.hpp"
@@ -328,12 +329,11 @@ bool LLVMToAmdgpuTranslator::toBackendFlavor(llvm::Module &M, PassHandler& PH) {
   AddressSpaceInferencePass ASIPass {ASMap};
   ASIPass.run(M, *PH.ModuleAnalysisManager);
   
-  // amdgpu does not like some function calls, so try to inline
-  // everything. Note: This should be done after ASI pass has fixed
-  // alloca address spaces, in case alloca values are passed as arguments!
+  // Force required calls inline after ASI has fixed alloca address spaces.
+  // Preserve the chosen policy for eligible helpers. [AI-Codex]
   for(auto& F: M) {
     if(F.getCallingConv() != llvm::CallingConv::AMDGPU_KERNEL) {
-      if(!F.empty()) {
+      if (!F.empty() && !F.hasFnAttribute(SkipForcedInliningAttr)) {
         F.addFnAttr(llvm::Attribute::AlwaysInline);
       }
     }

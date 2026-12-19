@@ -37,7 +37,9 @@ public:
       {"host-inline-growth", kernel_build_option::host_inline_growth},
       {"host-inline-threshold", kernel_build_option::host_inline_threshold},
       {"host-attributor", kernel_build_option::host_attributor},
-      {"host-cpu-target", kernel_build_option::host_cpu_target}
+      {"host-cpu-target", kernel_build_option::host_cpu_target},
+      {"ptx-inlining-policy", kernel_build_option::ptx_inlining_policy},
+      {"amdgpu-inlining-policy", kernel_build_option::amdgpu_inlining_policy}
     };
 
     _flags = {
