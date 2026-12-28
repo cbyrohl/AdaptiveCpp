@@ -1,0 +1,74 @@
+# Keep the fork's CI independent of upstream workflow changes. [AI-Codex/GPT-6]
+name: THOR toolchain
+
+on:
+  pull_request:
+    branches: [thor-toolchain]
+  push:
+    branches: [thor-toolchain]
+
+permissions:
+  contents: read
+
+jobs:
+  cpu:
+    name: LLVM ${{ matrix.llvm }} / ${{ matrix.target }}
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        llvm: [18, 21, 22]
+        target: [omp, generic]
+        # Pin images built by this fork's create-ci-docker action.
+        include:
+          - llvm: 18
+            digest: aad143ef3d0adfc4866ba88b3f35bcf547258a830f159dae9dcdd9eb2d1cfeb5
+          - llvm: 21
+            digest: bc61dc21ff1606707d0f7ba8fa1cfce414b56ed5c01416819b24b6b31d61b30e
+          - llvm: 22
+            digest: 8d3715eb195c33ad450a61f0aeff2082303584a3a2a1f2960fb8ae863ccac1b6
+    container: ghcr.io/cbyrohl/adaptivecpp-ci-linux:ubuntu-22.04-llvm-${{ matrix.llvm }}-thor-toolchain@sha256:${{ matrix.digest }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - name: Build AdaptiveCpp
+        run: |
+          cmake -S . -B build -GNinja -DCMAKE_INSTALL_PREFIX="$PWD/install" \
+            -DCLANG_EXECUTABLE_PATH=/usr/bin/clang++-${{ matrix.llvm }} \
+            -DLLVM_DIR=/usr/lib/llvm-${{ matrix.llvm }}/cmake
+          cmake --build build --target install
+      - name: Run SYCL tests on the CPU
+        env:
+          ACPP_VISIBILITY_MASK: omp
+        run: |
+          cmake -S tests -B build/tests -GNinja -DAdaptiveCpp_DIR="$PWD/install/lib/cmake/AdaptiveCpp" \
+            -DACPP_TARGETS=${{ matrix.target }} -DACPP_USE_ACCELERATED_CPU=${{ matrix.target == 'omp' }}
+          cmake --build build/tests --target sycl_tests
+          LD_LIBRARY_PATH="$PWD/install/lib" build/tests/sycl_tests
+      - name: Run compiler tests
+        env:
+          ACPP_VISIBILITY_MASK: omp
+        run: |
+          export LD_LIBRARY_PATH="$PWD/install/lib"
+          if [ "${{ matrix.target }}" = omp ]; then
+            cmake --build build/tests --target check-cbs
+          else
+            cmake --build build/tests --target check-sscp check-reflection
+          fi
+
+  gpu:
+    name: LLVM 21 / CUDA and HIP backend build
+    runs-on: ubuntu-22.04
+    container: ghcr.io/cbyrohl/adaptivecpp-ci-linux:ubuntu-22.04-llvm-21-rocm-6.3.1-cuda-11.0.2-thor-toolchain@sha256:9a91f9fc43e39f08eb0822583719201c61946a06daf57fb9cfd1c1889eb5a55e
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - name: Compile both GPU backends without a GPU
+        run: |
+          cmake -S . -B build -GNinja -DCMAKE_INSTALL_PREFIX="$PWD/install" \
+            -DCLANG_EXECUTABLE_PATH=/usr/bin/clang++-21 -DLLVM_DIR=/usr/lib/llvm-21/cmake \
+            -DWITH_CUDA_BACKEND=ON -DCUDA_TOOLKIT_ROOT_DIR=/opt/cuda \
+            -DWITH_ROCM_BACKEND=ON -DROCM_PATH=/opt/rocm -DACPP_EXPERIMENTAL_LLVM=ON
+          cmake --build build --target install
