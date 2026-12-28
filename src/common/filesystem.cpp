@@ -260,7 +260,16 @@ persistent_storage::persistent_storage() {
 
 std::string persistent_storage::generate_app_dir(const std::string& app_path) const {
   std::string app_subdirectory = "global";
-  if(!app_path.empty()) {
+  std::string app_id;
+  // Relocatable packages can opt into a stable identity. Keep arbitrary IDs
+  // out of filenames and separate from the <filename>-<hash> path namespace.
+  // [AI-Codex/GPT-6]
+  if(settings::try_retrieve_settings_variable("appdb_app_id", app_id) &&
+     !app_id.empty()) {
+    stable_running_hash h;
+    h(app_id.data(), app_id.size());
+    app_subdirectory = "id." + std::to_string(h.get_current_hash());
+  } else if(!app_path.empty()) {
     std::string app_filename = fs::path{app_path}.filename().string();
 
     stable_running_hash h;
