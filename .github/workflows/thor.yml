@@ -72,3 +72,44 @@ jobs:
             -DWITH_CUDA_BACKEND=ON -DCUDA_TOOLKIT_ROOT_DIR=/opt/cuda \
             -DWITH_ROCM_BACKEND=ON -DROCM_PATH=/opt/rocm -DACPP_EXPERIMENTAL_LLVM=ON
           cmake --build build --target install
+
+  # The metal-cpp headers require the macOS 26 SDK. [AI-Codex/GPT-6]
+  metal:
+    name: LLVM 21 / macOS Metal
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install LLVM and test dependencies
+        run: brew install llvm@21 lld@21 libomp boost ninja lit
+      - name: Build AdaptiveCpp with Metal
+        run: |
+          llvm=$(brew --prefix llvm@21)
+          omp=$(brew --prefix libomp)
+          cmake -S . -B build -GNinja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$PWD/install" -DCMAKE_OSX_SYSROOT="$(xcrun --show-sdk-path)" \
+            -DCMAKE_C_COMPILER=/usr/bin/clang -DCMAKE_CXX_COMPILER=/usr/bin/clang++ \
+            -DCLANG_EXECUTABLE_PATH="$llvm/bin/clang++" -DLLVM_DIR="$llvm/lib/cmake/llvm" \
+            -DACPP_LLD_PATH="$(brew --prefix lld@21)/bin/ld64.lld" \
+            -DWITH_OPENCL_BACKEND=OFF -DWITH_METAL_BACKEND=ON -DACPP_COMPILER_FEATURE_PROFILE=full \
+            -DSEQUENTIAL_LINK_LINE="$omp/lib/libomp.dylib" \
+            -DOMP_LINK_LINE="-fopenmp $omp/lib/libomp.dylib -L$omp/lib" \
+            -DOMP_CXX_FLAGS="-fopenmp -D_ENABLE_EXTENDED_ALIGNED_STORAGE -I$omp/include"
+          cmake --build build --target install
+      - name: Check for a Metal device
+        run: |
+          install/bin/acpp-info --list-devices | tee devices.txt
+          grep -A1 'Loaded backend .*: Metal$' devices.txt | grep -q 'Found device:'
+      - name: Build generic SSCP tests
+        run: |
+          cmake -S tests -B build/tests -GNinja -DAdaptiveCpp_DIR="$PWD/install/lib/cmake/AdaptiveCpp" \
+            -DACPP_TARGETS=generic -DWITH_PCUDA_TESTS=ON -DACPP_TEST_WORK_GROUP_SHUFFLE_EXT=ON
+          cmake --build build/tests --target sycl_tests pcuda_tests
+      - name: Run SYCL, PCUDA and compiler tests on Metal
+        env:
+          ACPP_VISIBILITY_MASK: metal
+        run: |
+          export DYLD_LIBRARY_PATH="$PWD/install/lib"
+          export PATH="$(brew --prefix llvm@21)/bin:$PATH"
+          build/tests/sycl_tests
+          build/tests/pcuda_tests
+          cmake --build build/tests --target check-sscp check-reflection
