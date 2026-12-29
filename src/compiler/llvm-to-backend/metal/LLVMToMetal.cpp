@@ -22,6 +22,7 @@
 #include "hipSYCL/glue/llvm-sscp/jit-reflection/queries.hpp"
 #include "hipSYCL/common/filesystem.hpp"
 #include "hipSYCL/common/debug.hpp"
+#include <llvm/ADT/FloatingPointMode.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/GlobalVariable.h>
@@ -333,6 +334,12 @@ struct ExpandIntrinsics : llvm::PassInfoMixin<ExpandIntrinsics> {
         expandCmpIntrinsic(II);
         II->eraseFromParent();
         Changed = true;
+#if LLVM_VERSION_MAJOR >= 16
+      } else if (ID == llvm::Intrinsic::is_fpclass && II->getArgOperand(0)->getType()->isFloatTy()) {
+        expandFloatClass(II);
+        II->eraseFromParent();
+        Changed = true;
+#endif
       } else if (ID == llvm::Intrinsic::lifetime_start ||
          ID == llvm::Intrinsic::lifetime_end ||
          ID == llvm::Intrinsic::assume ||
@@ -348,6 +355,52 @@ struct ExpandIntrinsics : llvm::PassInfoMixin<ExpandIntrinsics> {
     return Changed ? llvm::PreservedAnalyses::none()
                    : llvm::PreservedAnalyses::all();
   }
+
+#if LLVM_VERSION_MAJOR >= 16
+  void expandFloatClass(llvm::IntrinsicInst* II) {
+    llvm::IRBuilder<> B(II);
+    const auto Classes = llvm::cast<llvm::ConstantInt>(II->getArgOperand(1))->getZExtValue();
+
+    // Inspect IEEE binary32 bits so subnormals and signaling NaNs are
+    // classified without first passing through floating-point arithmetic.
+    auto* Bits = B.CreateBitCast(II->getArgOperand(0), B.getInt32Ty());
+    auto* Magnitude = B.CreateAnd(Bits, B.getInt32(0x7fffffff));
+    auto* Negative = B.CreateICmpSLT(Bits, B.getInt32(0));
+    auto* InfinityBits = B.getInt32(0x7f800000);
+    auto* MinNormalBits = B.getInt32(0x00800000);
+    llvm::Value* Result = B.getFalse();
+
+    auto AddSignedClass = [&](llvm::FPClassTest Neg, llvm::FPClassTest Pos, llvm::Value* Match) {
+      const bool TestNegative = Classes & Neg;
+      const bool TestPositive = Classes & Pos;
+      if (TestPositive || TestNegative) {
+        if (TestPositive != TestNegative)
+          Match = B.CreateAnd(Match, TestNegative ? Negative : B.CreateNot(Negative));
+        Result = B.CreateOr(Result, Match);
+      }
+    };
+
+    auto* Zero = B.CreateICmpEQ(Magnitude, B.getInt32(0));
+    auto* BelowNormal = B.CreateICmpULT(Magnitude, MinNormalBits);
+    AddSignedClass(llvm::fcNegZero, llvm::fcPosZero, Zero);
+    AddSignedClass(llvm::fcNegSubnormal, llvm::fcPosSubnormal, B.CreateAnd(BelowNormal, B.CreateNot(Zero)));
+    AddSignedClass(llvm::fcNegNormal, llvm::fcPosNormal,
+                   B.CreateAnd(B.CreateNot(BelowNormal), B.CreateICmpULT(Magnitude, InfinityBits)));
+    AddSignedClass(llvm::fcNegInf, llvm::fcPosInf, B.CreateICmpEQ(Magnitude, InfinityBits));
+
+    if (const auto NaNClasses = Classes & llvm::fcNan) {
+      auto* NaN = B.CreateICmpUGT(Magnitude, InfinityBits);
+      if (NaNClasses != llvm::fcNan) {
+        auto* QuietBit = B.CreateAnd(Bits, B.getInt32(0x00400000));
+        auto* QuietNaN = B.CreateICmpNE(QuietBit, B.getInt32(0));
+        NaN = B.CreateAnd(NaN, NaNClasses == llvm::fcQNan ? QuietNaN : B.CreateNot(QuietNaN));
+      }
+      Result = B.CreateOr(Result, NaN);
+    }
+
+    II->replaceAllUsesWith(Result);
+  }
+#endif
 
   void expandAbs(llvm::IntrinsicInst* II) {
     llvm::IRBuilder<> B(II);
