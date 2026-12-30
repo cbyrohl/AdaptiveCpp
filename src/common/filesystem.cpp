@@ -187,6 +187,12 @@ bool atomic_write(const std::string &filename, const std::string &data) {
   
   ostr.write(data.data(), data.size());
   ostr.close();
+  // Keep the last complete file on a failed write or flush. [AI-Codex/GPT-6]
+  if (!ostr) {
+    std::error_code ec;
+    fs::remove(tmp_path, ec);
+    return false;
+  }
 
   fs::rename(tmp_path, p);
 
