@@ -195,6 +195,10 @@ private:
   std::string _db_path;
 
   appdb_data _data;
+
+  // Retain the compact starting snapshot for three-way merges only when
+  // another process commits during our run. [AI-Codex/GPT-6]
+  std::vector<uint8_t> _initial;
 };
 
 

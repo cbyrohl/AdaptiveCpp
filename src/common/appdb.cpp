@@ -12,7 +12,17 @@
 #include "hipSYCL/common/appdb.hpp"
 #include "hipSYCL/common/filesystem.hpp"
 #include "hipSYCL/runtime/kernel_configuration.hpp"
+#include <cerrno>
+#include <chrono>
 #include <fstream>
+#include <thread>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
 #include <type_traits>
 
 namespace hipsycl::common::db {
@@ -111,36 +121,220 @@ void appdb_data::dump(std::ostream& ostr, int indentation_level) const {
   }
 }
 
-appdb::appdb(const std::string& db_path) 
-: _db_path{db_path}, _lock{0}, _was_modified{false} {
-
-  if(filesystem::exists(db_path)) {
-    std::ifstream file{_db_path, std::ios::in | std::ios::binary | std::ios::ate};
-    if (!file.is_open())
+// Serialize only the final read/merge/replace. The lock must outlive each
+// rename of the database, so keep a separate, persistent file. [AI-Codex/GPT-6]
+namespace {
+class commit_lock {
+public:
+  explicit commit_lock(const std::string &path) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds{1};
+#ifndef _WIN32
+    fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0)
       return;
-    std::streamsize file_size = file.tellg();
-    
-    file.seekg(0, std::ios::beg);
-
-    std::vector<uint8_t> file_content;
-    file_content.resize(file_size);
-    file.read(reinterpret_cast<char *>(file_content.data()), file_size);
-
-    _data = msgpack::unpack<appdb_data>(file_content);
+#endif
+    do {
+#ifdef _WIN32
+      handle =
+          CreateFileA(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                      OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+      if (handle != INVALID_HANDLE_VALUE) {
+        acquired = true;
+        return;
+      }
+      if (GetLastError() != ERROR_SHARING_VIOLATION)
+        return;
+#else
+      if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+        acquired = true;
+        return;
+      }
+      if (errno != EWOULDBLOCK && errno != EINTR)
+        return;
+#endif
+      std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    } while (std::chrono::steady_clock::now() < deadline);
   }
+
+  commit_lock(const commit_lock &) = delete;
+  commit_lock &operator=(const commit_lock &) = delete;
+  ~commit_lock() {
+#ifdef _WIN32
+    if (handle != INVALID_HANDLE_VALUE)
+      CloseHandle(handle);
+#else
+    if (fd >= 0)
+      close(fd);
+#endif
+  }
+  bool acquired = false;
+
+private:
+#ifdef _WIN32
+  HANDLE handle = INVALID_HANDLE_VALUE;
+#else
+  int fd = -1;
+#endif
+};
+
+bool read_snapshot(const std::string &path, std::vector<uint8_t> &bytes) {
+  std::ifstream file{path, std::ios::binary | std::ios::ate};
+  if (!file)
+    return !filesystem::exists(path);
+  const std::streamsize size = file.tellg();
+  if (size <= 0)
+    return false;
+  bytes.resize(size);
+  file.seekg(0);
+  return !!file.read(reinterpret_cast<char *>(bytes.data()), size);
+}
+
+bool decode(const std::vector<uint8_t> &bytes, appdb_data &data) {
+  if (bytes.empty())
+    return true;
+  std::error_code ec;
+  auto snapshot = msgpack::unpack<appdb_data>(bytes, ec);
+  if (ec)
+    return false;
+  data = std::move(snapshot);
+  return true;
+}
+
+// Slots are local to a process. Match by value and append observations in
+// commit order. At capacity keep the most recently observed values.
+int find_value(const kernel_arg_entry &arg, uint64_t value) {
+  for (int i = 0; i < kernel_arg_entry::max_tracked_values; ++i)
+    if (arg.common_values[i].count && arg.common_values[i].value == value)
+      return i;
+  return -1;
+}
+
+void merge_argument(kernel_arg_entry &out, const kernel_arg_entry &arg,
+                    const kernel_arg_entry *initial, size_t start,
+                    size_t offset) {
+  // Update matches before choosing eviction candidates. Otherwise an early
+  // insertion could discard history needed by a later slot. [AI-Codex/GPT-6]
+  for (bool insert : {false, true}) {
+    for (int j = 0; j < kernel_arg_entry::max_tracked_values; ++j) {
+      const auto &s = arg.common_values[j];
+      if (!s.count || s.last_used <= start)
+        continue;
+
+      int slot = find_value(out, s.value);
+      if ((slot < 0) != insert)
+        continue;
+
+      uint64_t delta = s.count;
+      if (initial) {
+        int prev = find_value(*initial, s.value);
+        if (prev >= 0 && initial->common_values[prev].count < s.count)
+          delta -= initial->common_values[prev].count;
+      }
+      const auto last_used = offset + (s.last_used - start);
+      if (slot < 0) {
+        slot = 0;
+        for (int k = 1; k < kernel_arg_entry::max_tracked_values; ++k)
+          if (out.common_values[k].last_used <
+              out.common_values[slot].last_used)
+            slot = k;
+        if (out.common_values[slot].last_used > last_used)
+          continue;
+        out.common_values[slot] = {s.value, 0, 0};
+        out.was_specialized[slot] = false;
+      }
+      out.common_values[slot].count += delta;
+      out.common_values[slot].last_used = last_used;
+      out.was_specialized[slot] |= arg.was_specialized[j];
+    }
+  }
+}
+
+void merge_profile(kernel_entry &dest, const kernel_entry &local,
+                   const kernel_entry &base) {
+  const auto start = base.num_registered_invocations;
+  if (local.num_registered_invocations <= start)
+    return;
+  if (dest.first_iads_invocation_run == kernel_entry::no_usage)
+    dest.first_iads_invocation_run = local.first_iads_invocation_run;
+  dest.kernel_args.resize(local.kernel_args.size());
+  for (size_t i = 0; i < local.kernel_args.size(); ++i) {
+    const auto &arg = local.kernel_args[i];
+    auto &out = dest.kernel_args[i];
+    const auto *initial =
+        i < base.kernel_args.size() ? &base.kernel_args[i] : nullptr;
+    merge_argument(out, arg, initial, start, dest.num_registered_invocations);
+  }
+  dest.num_registered_invocations += local.num_registered_invocations - start;
+}
+
+void merge(appdb_data &disk, const appdb_data &local, const appdb_data &base) {
+  const kernel_entry empty;
+  for (const auto &[id, record] : local.kernels) {
+    auto before = base.kernels.find(id);
+    auto &dest = disk.kernels[id];
+    const auto &initial = before == base.kernels.end() ? empty : before->second;
+    merge_profile(dest, record, initial);
+
+    // A compiled binary and its argument mapping must be reused together.
+    auto binary = local.binaries.find(id);
+    if (binary == local.binaries.end())
+      continue;
+    auto [pos, added] = disk.binaries.emplace(id, binary->second);
+    if (added) {
+      dest.retained_argument_indices = record.retained_argument_indices;
+      dest.is_free_of_indirect_access = record.is_free_of_indirect_access;
+    } else {
+      if (pos->second.jit_cache_filename != binary->second.jit_cache_filename ||
+          dest.retained_argument_indices != record.retained_argument_indices) {
+        // Either process may have published the file last. Force recompilation.
+        pos->second.jit_cache_filename.clear();
+      }
+      dest.is_free_of_indirect_access &= record.is_free_of_indirect_access;
+    }
+  }
+  for (const auto &[id, record] : local.scheduling_objects) {
+    auto [pos, added] = disk.scheduling_objects.emplace(id, record);
+    if (!added)
+      pos->second.is_free_of_indirect_access &=
+          record.is_free_of_indirect_access;
+  }
+}
+} // namespace
+
+appdb::appdb(const std::string &db_path)
+    : _lock{0}, _was_modified{false}, _db_path{db_path} {
+  if (!read_snapshot(_db_path, _initial) || !decode(_initial, _data))
+    _db_path.clear();
 }
 
 appdb::~appdb() {
-  if(_was_modified) {
+  if (!_was_modified || _db_path.empty())
+    return;
+
+  try {
+    commit_lock lock{_db_path + ".lock"};
+    if (!lock.acquired)
+      return;
+    std::vector<uint8_t> current;
+    if (!read_snapshot(_db_path, current))
+      return;
+    if (current != _initial) {
+      appdb_data latest, base;
+      // A missing or rolled-back generation can indicate a cache reset.
+      if (!decode(current, latest) ||
+          latest.content_version <= _data.content_version ||
+          !decode(_initial, base))
+        return;
+      merge(latest, _data, base);
+      _data = std::move(latest);
+    }
     ++_data.content_version;
-
-    auto data = msgpack::pack(_data);
-    std::string data_string;
-    data_string.resize(data.size());
-    std::memcpy(data_string.data(), data.data(), data.size());
-
-    common::filesystem::atomic_write(_db_path, data_string);
+    auto bytes = msgpack::pack(_data);
+    filesystem::atomic_write(_db_path, std::string(bytes.begin(), bytes.end()));
+  } catch (const std::exception &) {
+    // Persistence is best effort. A failed save must not terminate the program.
   }
 }
 
-}
+} // namespace hipsycl::common::db

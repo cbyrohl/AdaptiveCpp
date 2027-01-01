@@ -851,6 +851,9 @@ void Unpacker::unpack_type(uint32_t &value) {
 template<>
 inline
 void Unpacker::unpack_type(uint64_t &value) {
+  // Multibyte decoding accumulates bytes even for nonzero defaults.
+  // [AI-Codex/GPT-6]
+  value = 0;
   if (safe_data() == uint64) {
     safe_increment();
     for (auto i = sizeof(uint64_t); i > 0; --i) {
